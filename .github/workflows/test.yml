@@ -1,0 +1,60 @@
+
+name: Build Batocera X96-Mate
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout Batocera
+        uses: actions/checkout@v4
+        with:
+          repository: batocera-linux/batocera.linux
+          ref: master
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Check environment
+        run: |
+          uname -a
+          df -h
+          free -h
+
+      - name: Install Docker
+        run: |
+          docker --version
+
+      - name: Prepare build environment
+        run: |
+          make batocera-docker-image
+
+      - name: Build X96-Mate
+        run: |
+          make h616-build
+
+      - name: Verify X96-Mate configuration
+        run: |
+          grep -R "allwinner/h616/x96-mate" \
+            output/h616/build/batocera-system-* \
+            output/h616/target/usr/share 2>/dev/null || true
+
+      - name: List generated images
+        run: |
+          find output/h616/images -maxdepth 2 -type f -ls
+
+      - name: Upload X96-Mate image
+        uses: actions/upload-artifact@v4
+        with:
+          name: batocera-x96-mate-h616
+          path: |
+            output/h616/images/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
