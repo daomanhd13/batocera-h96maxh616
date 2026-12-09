@@ -9,52 +9,170 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    name: Build H616 X96-Mate
+
+    # Create a GitHub larger runner with this name/label.
+    # Recommended: Ubuntu 24.04, 4 CPU, 150 GB SSD.
+    runs-on:
+      labels: batocera-h616-150gb
+
     timeout-minutes: 360
 
     steps:
-      - name: Checkout Batocera
+      # 1. Get Batocera source
+      - name: Checkout source
         uses: actions/checkout@v4
         with:
-          repository: batocera-linux/batocera.linux
-          ref: master
-          submodules: recursive
           fetch-depth: 0
+          submodules: recursive
 
+      # 2. Check environment
       - name: Check environment
         run: |
-          uname -a
-          df -h
+          echo "CPU:"
+          nproc
+
+          echo "RAM:"
           free -h
 
-      - name: Install Docker
-        run: |
+          echo "Storage:"
+          df -h
+
+          echo "Docker:"
           docker --version
+          docker info
 
-      - name: Prepare build environment
+      # 3. Select ONLY X96-Mate
+      - name: Configure X96-Mate only
+        shell: bash
         run: |
-          make batocera-docker-image
+          set -euo pipefail
 
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          config = Path("configs/batocera-h616.board")
+          content = config.read_text()
+
+          # Compile only the X96-Mate device tree.
+          dts = (
+              'BR2_LINUX_KERNEL_INTREE_DTS_NAME='
+              '"allwinner/sun50i-h616-x96-mate"'
+          )
+
+          pattern = r"^BR2_LINUX_KERNEL_INTREE_DTS_NAME=.*$"
+
+          if not re.search(pattern, content, re.M):
+              raise SystemExit("H616 DTS configuration not found")
+
+          content = re.sub(
+              pattern, dts, content, flags=re.M
+          )
+
+          # Generate only the X96-Mate disk image.
+          image = (
+              'BR2_TARGET_BATOCERA_IMAGES='
+              '"allwinner/h616/x96-mate"'
+          )
+
+          pattern = r"^BR2_TARGET_BATOCERA_IMAGES=.*$"
+
+          if re.search(pattern, content, re.M):
+              content = re.sub(
+                  pattern, image, content, flags=re.M
+              )
+          else:
+              content += "\n" + image + "\n"
+
+          config.write_text(content)
+
+          print("X96-Mate configuration:")
+          print(content)
+          PY
+
+      # 4. Pull Batocera build container
+      - name: Pull Docker builder
+        run: |
+          make pull-docker-image
+
+      # 5. Build H616
       - name: Build X96-Mate
+        env:
+          BATCH_MODE: "1"
+          PARALLEL_BUILD: "1"
         run: |
           make h616-build
 
-      - name: Verify X96-Mate configuration
+      # 6. Verify Buildroot configuration
+      - name: Verify configuration
+        shell: bash
         run: |
-          grep -R "allwinner/h616/x96-mate" \
-            output/h616/build/batocera-system-* \
-            output/h616/target/usr/share 2>/dev/null || true
+          set -euo pipefail
 
-      - name: List generated images
+          CONFIG="output/h616/.config"
+
+          grep -Fx \
+            'BR2_TARGET_BATOCERA_IMAGES="allwinner/h616/x96-mate"' \
+            "$CONFIG"
+
+          grep -Fx \
+            'BR2_LINUX_KERNEL_INTREE_DTS_NAME="allwinner/sun50i-h616-x96-mate"' \
+            "$CONFIG"
+
+      # 7. Find the single generated image
+      - name: Collect X96-Mate image
+        shell: bash
         run: |
-          find output/h616/images -maxdepth 2 -type f -ls
+          set -euo pipefail
 
-      - name: Upload X96-Mate image
+          IMAGE_DIR="output/h616/images/batocera/images/h616"
+
+          if [ ! -d "$IMAGE_DIR" ]; then
+            echo "Image directory missing!"
+            find output/h616/images -maxdepth 5 -type f
+            exit 1
+          fi
+
+          mapfile -d '' IMAGES < <(
+            find "$IMAGE_DIR" -maxdepth 1 -type f \
+              \( -name 'batocera-h616-x96-mate-*.img' \
+                 -o -name 'batocera-h616-x96-mate-*.img.gz' \) \
+              -print0
+          )
+
+          if [ "${#IMAGES[@]}" -ne 1 ]; then
+            echo "Expected exactly one X96-Mate image."
+            echo "Found: ${#IMAGES[@]}"
+            find "$IMAGE_DIR" -maxdepth 1 -type f
+            exit 1
+          fi
+
+          mkdir -p artifact
+          cp "${IMAGES[0]}" artifact/
+
+          echo "Generated image:"
+          ls -lh artifact/
+
+      # 8. Upload only the disk image
+      - name: Upload X96-Mate
         uses: actions/upload-artifact@v4
         with:
-          name: batocera-x96-mate-h616
-          path: |
-            output/h616/images/
+          name: Batocera-H616-X96-Mate
+          path: artifact/*
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
+
+      # 9. Save diagnostics on failure
+      - name: Upload build logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: X96-Mate-build-logs
+          path: |
+            output/h616/build/build-time.log
+            output/h616/.config
+            configs/batocera-h616.board
+          if-no-files-found: ignore
+          retention-days: 3
